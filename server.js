@@ -13,11 +13,22 @@ const { buildSummary, synthesize } = require("./tts");
 
 const tracer = trace.getTracer("memo-analyzer");
 const meter = metrics.getMeter("memo-analyzer");
+
+// Custom metrics (G3)
 const sttConfidenceGauge = meter.createGauge("stt_confidence");
+const sttDurationGauge = meter.createGauge("stt_duration_seconds");
+const sttWordCountGauge = meter.createGauge("stt_word_count");
+const entityCountGauge = meter.createGauge("language_entity_count");
+const keyphraseCountGauge = meter.createGauge("language_keyphrase_count");
+const sentimentGauge = meter.createGauge("language_sentiment");
+const ttsCharCountGauge = meter.createGauge("tts_char_count");
 const stageSttHist = meter.createHistogram("stage_stt_ms");
 const stageLanguageHist = meter.createHistogram("stage_language_ms");
 const stageTtsHist = meter.createHistogram("stage_tts_ms");
 const searchLatencyHist = meter.createHistogram("search_latency_ms"); // domain metric
+
+const sessionLog = []; // in-memory log for /telemetry-summary (G8)
+const episodes = []; // in-memory archive for /search (resets on restart)
 
 // Runs fn inside a named child span and returns [result, elapsedMs].
 async function inStage(name, fn) {
@@ -36,8 +47,6 @@ async function inStage(name, fn) {
     }
   });
 }
-
-const episodes = []; // in-memory archive (resets when the app restarts)
 
 const app = express();
 app.use(express.json());
@@ -141,15 +150,43 @@ app.post("/process", upload.single("audio"), async (req, res) => {
       return synthesize(summaryText);
     });
 
+    // G3: custom metrics
     const attrs = {
       audio_format: audioFormat,
       language: transcription.language,
     };
+    const sentimentMap = { positive: 1, neutral: 0, negative: -1 };
     sttConfidenceGauge.record(transcription.confidence, attrs);
+    sttDurationGauge.record(transcription.duration_seconds, attrs);
+    sttWordCountGauge.record(
+      transcription.transcript.split(/\s+/).filter(Boolean).length,
+      attrs,
+    );
+    entityCountGauge.record(analysis.entities.length, attrs);
+    keyphraseCountGauge.record(analysis.key_phrases.length, attrs);
+    sentimentGauge.record(sentimentMap[analysis.sentiment.label] ?? 0, attrs);
+    ttsCharCountGauge.record(tts.char_count, attrs);
     stageSttHist.record(sttMs, attrs);
     stageLanguageHist.record(langMs, attrs);
     stageTtsHist.record(ttsMs, attrs);
+
+    // G4: pipeline_completed event, recorded as attributes on the request span
     rootSpan?.setAttribute("event.name", "pipeline_completed");
+    rootSpan?.setAttribute("stt.confidence", transcription.confidence);
+    rootSpan?.setAttribute("stt.language", transcription.language);
+    rootSpan?.setAttribute("entities.count", analysis.entities.length);
+    rootSpan?.setAttribute("sentiment", analysis.sentiment.label);
+
+    // G8: in-memory log
+    sessionLog.push({
+      confidence: transcription.confidence,
+      language: transcription.language,
+      entity_count: analysis.entities.length,
+      sentiment: analysis.sentiment.label,
+      stt_ms: sttMs,
+      language_ms: langMs,
+      tts_ms: ttsMs,
+    });
 
     episodes.push({
       id: episodes.length + 1,
@@ -167,6 +204,7 @@ app.post("/process", upload.single("audio"), async (req, res) => {
   } catch (err) {
     rootSpan?.setAttribute("event.name", "pipeline_error");
     rootSpan?.setAttribute("error.stage", stage);
+    rootSpan?.setAttribute("error.message", err.message);
     if (err.code === "BAD_AUDIO")
       return res.status(415).json({ error: err.message, stage });
     if (err.code === "BAD_INPUT")
@@ -206,6 +244,32 @@ app.get("/search", (req, res) => {
   const latency_ms = Math.round((performance.now() - t0) * 100) / 100;
   searchLatencyHist.record(latency_ms, { result_count: results.length });
   res.json({ query: q, latency_ms, result_count: results.length, results });
+});
+
+app.get("/telemetry-summary", (req, res) => {
+  if (sessionLog.length === 0) return res.json({ message: "No calls yet" });
+  const confs = sessionLog.map((e) => e.confidence);
+  const sttSorted = sessionLog.map((e) => e.stt_ms).sort((a, b) => a - b);
+  const p95 =
+    sttSorted[
+      Math.min(sttSorted.length - 1, Math.floor(sttSorted.length * 0.95))
+    ];
+  res.json({
+    total_calls: sessionLog.length,
+    avg_confidence:
+      Math.round((confs.reduce((a, b) => a + b, 0) / confs.length) * 1000) /
+      1000,
+    min_confidence: Math.min(...confs),
+    p95_stt_ms: Math.round(p95 * 10) / 10,
+    sentiment_breakdown: ["positive", "neutral", "negative"].reduce(
+      (acc, s) => ({
+        ...acc,
+        [s]: sessionLog.filter((e) => e.sentiment === s).length,
+      }),
+      {},
+    ),
+    calls: sessionLog.slice(-10),
+  });
 });
 
 app.use((err, req, res, next) => {
