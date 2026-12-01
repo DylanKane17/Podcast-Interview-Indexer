@@ -1,6 +1,7 @@
 const { initTelemetry } = require("./telemetry");
 initTelemetry(); // must run before express and the Azure SDKs
 
+const crypto = require("crypto");
 const express = require("express");
 const multer = require("multer");
 const fs = require("fs");
@@ -10,6 +11,13 @@ const { trace, metrics } = require("@opentelemetry/api");
 const { convertToWav, transcribeWav } = require("./transcribe");
 const { analyzeText, errorReason } = require("./analyze");
 const { buildSummary, synthesize } = require("./tts");
+const { getUser } = require("./auth");
+const {
+  addEpisode,
+  listEpisodes,
+  getEpisode,
+  searchEpisodes,
+} = require("./store");
 
 const tracer = trace.getTracer("memo-analyzer");
 const meter = metrics.getMeter("memo-analyzer");
@@ -28,7 +36,6 @@ const stageTtsHist = meter.createHistogram("stage_tts_ms");
 const searchLatencyHist = meter.createHistogram("search_latency_ms"); // domain metric
 
 const sessionLog = []; // in-memory log for /telemetry-summary (G8)
-const episodes = []; // in-memory archive for /search (resets on restart)
 
 // Runs fn inside a named child span and returns [result, elapsedMs].
 async function inStage(name, fn) {
@@ -48,8 +55,31 @@ async function inStage(name, fn) {
   });
 }
 
+function setUserSpanAttributes(span, user) {
+  span?.setAttribute("user.authenticated", Boolean(user));
+  if (user) {
+    // The stable hash supports correlation without exporting an identity to telemetry.
+    const idHash = crypto.createHash("sha256").update(user.id).digest("hex").slice(0, 12);
+    span?.setAttribute("user.id_hash", idHash);
+  }
+}
+
+function episodeSummary(episode) {
+  return {
+    id: episode.id,
+    title: episode.title,
+    created_at: episode.created_at,
+    key_phrases: episode.key_phrases.slice(0, 5),
+    entity_count: episode.entities.length,
+  };
+}
+
 const app = express();
 app.use(express.json());
+app.use((req, res, next) => {
+  req.user = getUser(req);
+  next();
+});
 app.use(express.static(path.join(__dirname, "client", "dist")));
 
 const upload = multer({
@@ -58,6 +88,26 @@ const upload = multer({
 });
 
 app.get("/health", (req, res) => res.json({ status: "ok" }));
+
+app.get("/me", (req, res) => {
+  res.json({
+    authenticated: Boolean(req.user),
+    name: req.user ? req.user.name : null,
+  });
+});
+
+app.get("/episodes", (req, res) => {
+  if (!req.user) return res.status(401).json({ error: "Sign in to view your memos." });
+  res.json({ episodes: listEpisodes(req.user.id).map(episodeSummary) });
+});
+
+app.get("/episodes/:id", (req, res) => {
+  if (!req.user) return res.status(404).json({ error: "Episode not found." });
+  // Looking up within the current user's collection prevents leaking another user's episode.
+  const episode = getEpisode(req.user.id, req.params.id);
+  if (!episode) return res.status(404).json({ error: "Episode not found." });
+  res.json({ episode });
+});
 
 app.post("/transcribe", upload.single("audio"), async (req, res) => {
   if (!req.file) {
@@ -97,6 +147,8 @@ app.post("/analyze", async (req, res) => {
 });
 
 app.post("/process", upload.single("audio"), async (req, res) => {
+  const rootSpan = trace.getActiveSpan();
+  setUserSpanAttributes(rootSpan, req.user);
   if (!req.file) {
     return res.status(400).json({
       error: "No file uploaded. Send a multipart field named 'audio'.",
@@ -108,7 +160,6 @@ app.post("/process", upload.single("audio"), async (req, res) => {
     req.file.originalname.split(".").pop() || "unknown"
   ).toLowerCase();
   let stage = "upload";
-  const rootSpan = trace.getActiveSpan();
   rootSpan?.setAttribute("audio.format", audioFormat);
 
   try {
@@ -188,13 +239,15 @@ app.post("/process", upload.single("audio"), async (req, res) => {
       tts_ms: ttsMs,
     });
 
-    episodes.push({
-      id: episodes.length + 1,
-      title: req.file.originalname,
-      transcript: transcription.transcript,
-      key_phrases: analysis.key_phrases,
-      entities: analysis.entities,
-    });
+    // Anonymous processing remains supported; only signed-in users receive saved memos.
+    if (req.user) {
+      addEpisode(req.user.id, {
+        title: req.file.originalname,
+        transcript: transcription.transcript,
+        key_phrases: analysis.key_phrases,
+        entities: analysis.entities,
+      });
+    }
 
     res.json({
       transcription,
@@ -223,6 +276,10 @@ app.post("/process", upload.single("audio"), async (req, res) => {
 
 // Minimal search so the domain metric (search latency) has something to measure.
 app.get("/search", (req, res) => {
+  const rootSpan = trace.getActiveSpan();
+  setUserSpanAttributes(rootSpan, req.user);
+  if (!req.user) return res.status(401).json({ error: "Sign in to search your memos." });
+
   const t0 = performance.now();
   const q = String(req.query.q || "")
     .trim()
@@ -231,16 +288,14 @@ app.get("/search", (req, res) => {
     return res
       .status(400)
       .json({ error: "Provide a query like /search?q=carbon" });
-  const results = episodes
-    .filter((e) => e.transcript.toLowerCase().includes(q))
-    .map((e) => {
-      const i = e.transcript.toLowerCase().indexOf(q);
-      return {
-        episode_id: e.id,
-        title: e.title,
-        snippet: e.transcript.slice(Math.max(0, i - 40), i + 80),
-      };
-    });
+  const results = searchEpisodes(req.user.id, q).map((episode) => {
+    const i = episode.transcript.toLowerCase().indexOf(q);
+    return {
+      episode_id: episode.id,
+      title: episode.title,
+      snippet: episode.transcript.slice(Math.max(0, i - 40), i + 80),
+    };
+  });
   const latency_ms = Math.round((performance.now() - t0) * 100) / 100;
   searchLatencyHist.record(latency_ms, { result_count: results.length });
   res.json({ query: q, latency_ms, result_count: results.length, results });

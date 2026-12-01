@@ -6,6 +6,9 @@ export default defineConfig({
   server: {
     proxy: {
       "/process": "http://localhost:3000",
+      "/me": "http://localhost:3000",
+      "/episodes": "http://localhost:3000",
+      "/search": "http://localhost:3000",
     },
   },
 });

@@ -1,10 +1,15 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import Recorder from "./components/Recorder.jsx";
 import UploadInput from "./components/UploadInput.jsx";
 import Results from "./components/Results.jsx";
 import "./App.css";
 
 const MAX_FILE_SIZE = 25 * 1024 * 1024;
+
+function formatDate(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.valueOf()) ? "Saved recently" : date.toLocaleString();
+}
 
 function App() {
   const [audioFile, setAudioFile] = useState(null);
@@ -13,6 +18,35 @@ function App() {
   const [inputError, setInputError] = useState("");
   const [requestError, setRequestError] = useState(null);
   const [results, setResults] = useState(null);
+  const [auth, setAuth] = useState({ loading: true, authenticated: false, name: null });
+  const [episodes, setEpisodes] = useState([]);
+  const [selectedEpisode, setSelectedEpisode] = useState(null);
+  const [memoError, setMemoError] = useState("");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState(null);
+
+  const loadEpisodes = useCallback(async () => {
+    const response = await fetch("/episodes");
+    const payload = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(payload?.error || "Could not load your memos.");
+    setEpisodes(Array.isArray(payload?.episodes) ? payload.episodes : []);
+  }, []);
+
+  useEffect(() => {
+    async function loadSession() {
+      try {
+        const response = await fetch("/me");
+        const payload = await response.json();
+        const signedIn = Boolean(payload?.authenticated);
+        setAuth({ loading: false, authenticated: signedIn, name: payload?.name || null });
+        if (signedIn) await loadEpisodes();
+      } catch {
+        setAuth({ loading: false, authenticated: false, name: null });
+      }
+    }
+
+    loadSession();
+  }, [loadEpisodes]);
 
   const handleUpload = (file) => {
     setInputError("");
@@ -90,6 +124,13 @@ function App() {
       }
 
       setResults(payload);
+      if (auth.authenticated) {
+        try {
+          await loadEpisodes();
+        } catch (err) {
+          setMemoError(err.message);
+        }
+      }
     } catch {
       setRequestError({
         error:
@@ -98,6 +139,37 @@ function App() {
       });
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const openEpisode = async (id) => {
+    setMemoError("");
+    try {
+      const response = await fetch(`/episodes/${encodeURIComponent(id)}`);
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(payload?.error || "Could not open that memo.");
+      setSelectedEpisode(payload.episode);
+    } catch (err) {
+      setMemoError(err.message);
+    }
+  };
+
+  const handleSearch = async (event) => {
+    event.preventDefault();
+    const query = searchQuery.trim();
+    if (!query) {
+      setSearchResults(null);
+      return;
+    }
+
+    setMemoError("");
+    try {
+      const response = await fetch(`/search?q=${encodeURIComponent(query)}`);
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(payload?.error || "Could not search your memos.");
+      setSearchResults(payload);
+    } catch (err) {
+      setMemoError(err.message);
     }
   };
 
@@ -112,7 +184,18 @@ function App() {
           </span>
           <span>FIELDNOTES</span>
         </a>
-        <span className="topbar-note">INTERVIEW INTELLIGENCE · 01</span>
+        <div className="account-area">
+          {auth.authenticated ? (
+            <>
+              <span>Signed in as {auth.name}</span>
+              <a href="/.auth/logout?post_logout_redirect_uri=/">Sign out</a>
+            </>
+          ) : auth.loading ? (
+            <span>Checking sign-in…</span>
+          ) : (
+            <a href="/.auth/login/aad?post_login_redirect_uri=/">Sign in</a>
+          )}
+        </div>
       </header>
 
       <section className="hero">
@@ -205,6 +288,80 @@ function App() {
         </div>
 
         <Results results={results} />
+      </section>
+
+      <section className="memos-panel" aria-label="My memos">
+        <div className="section-heading">
+          <div>
+            <span className="section-index">03 / LIBRARY</span>
+            <h2>My memos</h2>
+          </div>
+        </div>
+        {!auth.authenticated ? (
+          <p className="memos-empty">Sign in to save and search your memos.</p>
+        ) : (
+          <div className="memos-layout">
+            <div>
+              <form className="memo-search" onSubmit={handleSearch}>
+                <label htmlFor="memo-search">Search your memos</label>
+                <div>
+                  <input
+                    id="memo-search"
+                    value={searchQuery}
+                    onChange={(event) => setSearchQuery(event.target.value)}
+                    placeholder="Find a word or phrase"
+                  />
+                  <button type="submit">Search</button>
+                </div>
+              </form>
+
+              {memoError && <p className="inline-error" role="alert">{memoError}</p>}
+              {searchResults ? (
+                <div className="memo-list" aria-live="polite">
+                  <p className="memo-list-label">{searchResults.result_count} search result{searchResults.result_count === 1 ? "" : "s"}</p>
+                  {searchResults.results.map((result) => (
+                    <button className="memo-row" type="button" key={result.episode_id} onClick={() => openEpisode(result.episode_id)}>
+                      <strong>{result.title}</strong>
+                      <span>{result.snippet}</span>
+                    </button>
+                  ))}
+                </div>
+              ) : episodes.length > 0 ? (
+                <div className="memo-list">
+                  {episodes.map((episode) => (
+                    <button className="memo-row" type="button" key={episode.id} onClick={() => openEpisode(episode.id)}>
+                      <strong>{episode.title}</strong>
+                      <span>{formatDate(episode.created_at)} · {episode.entity_count} entities</span>
+                      {episode.key_phrases.length > 0 && <small>{episode.key_phrases.join(" · ")}</small>}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className="memos-empty">Your processed memos will appear here.</p>
+              )}
+            </div>
+
+            <article className="memo-detail">
+              {selectedEpisode ? (
+                <>
+                  <span className="section-index">MEMO DETAIL</span>
+                  <h3>{selectedEpisode.title}</h3>
+                  <p className="memo-date">{formatDate(selectedEpisode.created_at)}</p>
+                  <h4>TRANSCRIPT</h4>
+                  <p>{selectedEpisode.transcript}</p>
+                  <h4>KEY PHRASES</h4>
+                  <div className="phrase-list">
+                    {selectedEpisode.key_phrases.slice(0, 5).map((phrase, index) => (
+                      <span className="phrase-tag" key={`${phrase}-${index}`}>{phrase}</span>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <p className="memos-empty">Choose a memo to read its saved transcript.</p>
+              )}
+            </article>
+          </div>
+        )}
       </section>
 
       <footer className="footer">
