@@ -1,6 +1,7 @@
 node_modules/
 client/node_modules/
 temp_audio/
+data/
 *.wav
 *.mp3
 *.aiff
@@ -9,3 +10,7 @@ __pycache__/
 *.pyc
 out.json
 live.json
+app.zip
+logs.zip
+logs/
+*.csv

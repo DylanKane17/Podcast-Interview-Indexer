@@ -1,6 +1,7 @@
 const axios = require("axios");
 
-const MAX_CHARS = 5120; // Azure's limit for one document in a synchronous call
+const CHUNK_MAX_CHARS = 4500;
+const MAX_CHUNKS = 20;
 const HANDSHAKE_RETRY_DELAY_MS = 300;
 
 class InputError extends Error {
@@ -61,16 +62,7 @@ function errorReason(err) {
   return err.response?.data?.error?.message || err.message;
 }
 
-async function analyzeText(text, language = "en") {
-  if (typeof text !== "string" || !text.trim()) {
-    throw new InputError("Body must be JSON with a non-empty 'text' string.");
-  }
-  if (text.length > MAX_CHARS) {
-    throw new InputError(
-      `Text is ${text.length} characters; the limit is ${MAX_CHARS}.`,
-    );
-  }
-
+async function analyzeChunk(text, language) {
   // The three required features run in parallel. Linked entities is optional,
   // so its failure is caught separately and does not fail the whole request.
   const [keyPhrases, entities, sentiment, linked] = await Promise.all([
@@ -95,20 +87,133 @@ async function analyzeText(text, language = "en") {
   ]);
 
   return {
-    language,
-    key_phrases: keyPhrases.keyPhrases,
+    keyPhrases: keyPhrases.keyPhrases,
     entities: entities.entities.map((e) => ({
       text: e.text,
       category: e.category,
       subcategory: e.subcategory || null,
       confidence: e.confidenceScore,
     })),
-    sentiment: {
-      label: sentiment.sentiment,
-      confidence: sentiment.confidenceScores[sentiment.sentiment] ?? null,
-      scores: sentiment.confidenceScores,
-    },
-    linked_entities: linked,
+    sentiment: sentiment.confidenceScores,
+    linked,
+  };
+}
+
+function splitIntoChunks(text) {
+  const chunks = [];
+  let start = 0;
+
+  // Azure has a per-document character limit, so longer transcripts need smaller requests.
+  while (start < text.length) {
+    const limit = Math.min(start + CHUNK_MAX_CHARS, text.length);
+    if (limit === text.length) {
+      chunks.push(text.slice(start));
+      break;
+    }
+
+    let end = limit;
+    let foundSentenceBoundary = false;
+    for (let index = limit - 1; index >= start; index -= 1) {
+      if (/[.!?]/.test(text[index]) && /\s/.test(text[index + 1] || "")) {
+        end = index + 1;
+        foundSentenceBoundary = true;
+        break;
+      }
+    }
+
+    if (!foundSentenceBoundary) {
+      for (let index = limit - 1; index > start; index -= 1) {
+        if (/\s/.test(text[index])) {
+          end = index + 1;
+          break;
+        }
+      }
+    }
+
+    chunks.push(text.slice(start, end));
+    start = end;
+  }
+
+  return chunks;
+}
+
+function mergeKeyPhrases(chunkResults) {
+  const seen = new Set();
+
+  return chunkResults.flatMap((result) => result.keyPhrases).filter((phrase) => {
+    const key = phrase.toLocaleLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function mergeEntities(chunkResults) {
+  const seen = new Set();
+
+  return chunkResults.flatMap((result) => result.entities).filter((entity) => {
+    const key = `${entity.text}\u0000${entity.category}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function mergeSentiment(chunkResults, chunks) {
+  const labels = ["positive", "neutral", "negative"];
+  const totalLength = chunks.reduce((total, chunk) => total + chunk.length, 0);
+  const scores = Object.fromEntries(labels.map((label) => [label, 0]));
+
+  chunkResults.forEach((result, index) => {
+    labels.forEach((label) => {
+      scores[label] += (result.sentiment[label] ?? 0) * chunks[index].length;
+    });
+  });
+  labels.forEach((label) => {
+    scores[label] /= totalLength;
+  });
+
+  const label = labels.reduce((highest, candidate) =>
+    scores[candidate] > scores[highest] ? candidate : highest,
+  );
+  return { label, confidence: scores[label], scores };
+}
+
+function mergeLinkedEntities(chunkResults) {
+  const unavailable = chunkResults.find((result) => !result.linked.available);
+  if (unavailable) return unavailable.linked;
+
+  return {
+    available: true,
+    items: chunkResults.flatMap((result) => result.linked.items),
+  };
+}
+
+async function analyzeText(text, language = "en") {
+  if (typeof text !== "string" || !text.trim()) {
+    throw new InputError("Body must be JSON with a non-empty 'text' string.");
+  }
+
+  const chunks = splitIntoChunks(text);
+  if (chunks.length > MAX_CHUNKS) {
+    throw new InputError(
+      `Text requires ${chunks.length} chunks; the limit is ${MAX_CHUNKS}.`,
+    );
+  }
+
+  const chunkResults = [];
+  for (const chunk of chunks) {
+    // Process chunks serially to avoid exhausting the free-tier request rate.
+    chunkResults.push(await analyzeChunk(chunk, language));
+  }
+
+  return {
+    language,
+    key_phrases: mergeKeyPhrases(chunkResults),
+    entities: mergeEntities(chunkResults),
+    sentiment: mergeSentiment(chunkResults, chunks),
+    linked_entities: mergeLinkedEntities(chunkResults),
+    chunk_count: chunks.length,
   };
 }
 

@@ -117,7 +117,8 @@ function App() {
 
       if (!payload || typeof payload !== "object") {
         setRequestError({
-          error: "The server returned an empty or invalid JSON response.",
+          // Surface the status even when a proxy returns HTML or an empty body.
+          error: `The server returned HTTP ${response.status} with an empty or non-JSON response.`,
           stage: "response",
         });
         return;
